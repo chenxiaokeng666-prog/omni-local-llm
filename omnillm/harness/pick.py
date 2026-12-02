@@ -4,7 +4,8 @@ Pipeline: candidates (configured aliases and installed Ollama models, or an expl
 (placement, memory and GPU layers at one context length) → load check → your eval suite → a short decode
 benchmark → Pareto front over quality × speed × memory → one recommendation, chosen by `prefer`.
 
-Nothing is downloaded: every request is sent with ``local_files_only``.
+Measuring never downloads: every request is sent with ``local_files_only``. Suggesting and downloading new
+models (``--suggest --pull``) is a separate, explicit step: see `omnillm.harness.pick_suggest`.
 """
 
 import math
@@ -19,6 +20,7 @@ from omnillm.core.errors import BackendUnavailableError, ModelNotDownloadedError
 from omnillm.core.fit import analyze_model_fit
 from omnillm.core.hardware import FitRecommendation, HardwareProfile, QuantFitResult, QuantFitStatus, detect_hardware
 from omnillm.core.manager import LocalLLMManager
+from omnillm.core.model_info import GIB
 from omnillm.core.types import ModelTarget
 from omnillm.harness.benchmark import BenchmarkHarness, BenchmarkResult, BenchmarkTarget
 from omnillm.harness.eval import EvalHarness, EvalSuiteResult, EvalTestCase
@@ -58,7 +60,16 @@ class PickCandidate:
     bench: BenchmarkResult | None = None
     pareto: bool = False
     elapsed_s: float = 0.0
+    load_s: float = 0.0  # the load check: mostly reading the model into memory
     local: bool = True  # runs on this machine (Ollama, llama.cpp), so fit and runtime options apply
+    installed: bool = True  # False for a suggested model that isn't downloaded yet
+    download_gb: float | None = None  # approximate download size, set for suggested models
+    downloaded: bool = False  # downloaded by this run
+    removed: bool = False  # downloaded by this run, then removed because it didn't win
+
+    @property
+    def suggested(self) -> bool:
+        return self.download_gb is not None
 
     @property
     def memory_gb(self) -> float | None:
@@ -86,6 +97,17 @@ class PickCandidate:
         if not self.bench or not self.bench.runs:
             return 0.0
         return statistics.median(run.tokens_per_second for run in self.bench.runs)
+
+    @property
+    def seconds_per_task(self) -> float:
+        """Median time to answer one suite case: what you wait on your own tasks (inf when not measured).
+
+        This is pick's speed: unlike tokens/sec it counts how much a model writes, so a thinking model that
+        reasons for a minute before answering is slow, however fast it generates.
+        """
+        if not self.eval or not self.eval.results:
+            return math.inf
+        return statistics.median(result.latency_ms for result in self.eval.results) / 1000
 
     @property
     def ttft_ms(self) -> float | None:
@@ -138,9 +160,15 @@ class PickCandidate:
             "total": self.total,
             "pass_rate": round(self.pass_rate, 4),
             "ttft_ms": round(self.ttft_ms, 1) if self.ttft_ms is not None else None,
+            "seconds_per_task": round(self.seconds_per_task, 3) if self.eval else None,
             "tokens_per_second": round(self.tokens_per_second, 2),
             "pareto": self.pareto,
             "elapsed_s": round(self.elapsed_s, 1),
+            "load_s": round(self.load_s, 1),
+            "suggested": self.suggested,
+            "download_gb": self.download_gb,
+            "downloaded": self.downloaded,
+            "removed": self.removed,
             "failures": [
                 {"name": r.test_case.name, "error": r.error}
                 for r in (self.eval.results if self.eval else ())
@@ -156,8 +184,9 @@ def _memory_or_inf(candidate: PickCandidate) -> float:
 def _dominates(a: PickCandidate, b: PickCandidate) -> bool:
     """True when `a` is at least as good as `b` on quality, speed and memory, and better on one."""
     a_mem, b_mem = _memory_or_inf(a), _memory_or_inf(b)
-    at_least = a.passed >= b.passed and a.tokens_per_second >= b.tokens_per_second and a_mem <= b_mem
-    better = a.passed > b.passed or a.tokens_per_second > b.tokens_per_second or a_mem < b_mem
+    a_time, b_time = a.seconds_per_task, b.seconds_per_task
+    at_least = a.passed >= b.passed and a_time <= b_time and a_mem <= b_mem
+    better = a.passed > b.passed or a_time < b_time or a_mem < b_mem
     return at_least and better
 
 
@@ -168,13 +197,13 @@ def mark_pareto(candidates: Sequence[PickCandidate]) -> None:
 
 
 def _fastest_first(candidate: PickCandidate) -> tuple[float, float, int]:
-    return (-candidate.tokens_per_second, _memory_or_inf(candidate), -candidate.passed)
+    return (candidate.seconds_per_task, _memory_or_inf(candidate), -candidate.passed)
 
 
 def _speedup(fast: PickCandidate, slow: PickCandidate) -> str:
-    if slow.tokens_per_second <= 0:
+    if not 0 < fast.seconds_per_task < math.inf or slow.seconds_per_task == math.inf:
         return "faster"
-    return f"{fast.tokens_per_second / slow.tokens_per_second:.1f}× faster"
+    return f"{slow.seconds_per_task / fast.seconds_per_task:.1f}× faster"
 
 
 def _passes(count: int) -> str:
@@ -195,6 +224,8 @@ def choose(
       is too small to tell apart don't cost speed).
     * ``speed``: the fastest model.
 
+    Speed is `PickCandidate.seconds_per_task`: the median time to answer a case of the suite.
+
     Candidates passing less than `min_pass` of the suite are never recommended.
     """
     measured = [c for c in candidates if c.status == "ok"]
@@ -203,7 +234,7 @@ def choose(
     n = measured[0].total
     eligible = [c for c in measured if c.pass_rate >= min_pass]
     if not eligible:
-        best = max(measured, key=lambda c: (c.passed, c.tokens_per_second))
+        best = max(measured, key=lambda c: (c.passed, -c.seconds_per_task))
         return None, (
             f"No candidate passes at least {min_pass:.0%} of the suite (best: {best.ref}, {best.passed}/{n}). "
             "Lower --min-pass to accept it."
@@ -214,7 +245,7 @@ def choose(
     if prefer == "speed":
         winner = min(eligible, key=_fastest_first)
         floor = f" passing at least {min_pass:.0%}" if min_pass > 0 else ""
-        reason = f"Fastest model ({winner.tokens_per_second:.1f} tok/s){floor} ({winner.passed}/{n})."
+        reason = f"Fastest model ({_format_seconds(winner.seconds_per_task)} per task){floor} ({winner.passed}/{n})."
         if winner.passed < best_passes:
             leader = min(top, key=_fastest_first)
             reason += f" {leader.ref} passes {best_passes}/{n}."
@@ -226,11 +257,7 @@ def choose(
             ", and the fastest of those tied." if len(top) > 1 else "."
         )
         rival = min(
-            (
-                c
-                for c in eligible
-                if c.passed >= best_passes - margin and c.tokens_per_second > winner.tokens_per_second
-            ),
+            (c for c in eligible if c.passed >= best_passes - margin and c.seconds_per_task < winner.seconds_per_task),
             key=_fastest_first,
             default=None,
         )
@@ -262,6 +289,12 @@ def _hardware_label(hardware: HardwareProfile) -> str:
     return f"CPU only, {hardware.total_ram_gb:.0f} GB RAM"
 
 
+def _format_seconds(seconds: float) -> str:
+    if seconds == math.inf:
+        return "-"
+    return f"{seconds:.1f} s" if seconds < 60 else _duration(seconds)
+
+
 def _format_ttft(ms: float | None) -> str:
     if ms is None:
         return "-"
@@ -285,7 +318,7 @@ class PickReport:
     def measured(self) -> list[PickCandidate]:
         """Candidates that finished, most passes first, then fastest."""
         done = [c for c in self.candidates if c.status == "ok"]
-        return sorted(done, key=lambda c: (-c.passed, -c.tokens_per_second, _memory_or_inf(c)))
+        return sorted(done, key=lambda c: (-c.passed, c.seconds_per_task, _memory_or_inf(c)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -310,16 +343,18 @@ class PickReport:
         measured = self.measured
         if measured:
             best_passes = max(c.passed for c in measured)
-            top_speed = max(c.tokens_per_second for c in measured)
+            quickest = min(c.seconds_per_task for c in measured)
             rows = []
             for c in measured:
                 notes = []
                 if c.passed == best_passes:
                     notes.append("★ best quality")
-                if c.tokens_per_second == top_speed and top_speed > 0:
+                if c.seconds_per_task == quickest:
                     notes.append("★ fastest")
                 if not c.pareto:
                     notes.append("(dominated)")
+                if c.downloaded:
+                    notes.append("(downloaded, removed)" if c.removed else "(downloaded)")
                 memory = "?" if c.memory_gb is None else f"{'' if c.memory_exact else '~'}{c.memory_gb:.1f} GB"
                 rows.append(
                     [
@@ -329,14 +364,15 @@ class PickReport:
                         c.placement,
                         memory,
                         f"{c.passed}/{c.total}",
+                        _format_seconds(c.seconds_per_task),
                         _format_ttft(c.ttft_ms),
                         f"{c.tokens_per_second:.1f}",
                         "  ".join(notes),
                     ]
                 )
-            headers = ["", "MODEL", "QUANT", "PLACEMENT", "MEMORY", "PASS", "TTFT", "TOK/S", ""]
+            headers = ["", "MODEL", "QUANT", "PLACEMENT", "MEMORY", "PASS", "PER TASK", "TTFT", "TOK/S", ""]
             widths = [max(len(row[i]) for row in [headers, *rows]) for i in range(len(headers))]
-            right = {4, 5, 6, 7}
+            right = {4, 5, 6, 7, 8}
 
             def line(values: list[str]) -> str:
                 cells = [v.rjust(widths[i]) if i in right else v.ljust(widths[i]) for i, v in enumerate(values)]
@@ -347,11 +383,16 @@ class PickReport:
         else:
             lines.append("No candidate finished the suite.")
 
-        not_measured = [c for c in self.candidates if c.status in ("skipped", "failed")]
+        over_budget = [c for c in self.candidates if c.status == "skipped" and c.suggested and not c.downloaded]
+        not_measured = [c for c in self.candidates if c.status in ("skipped", "failed") and c not in over_budget]
         if not_measured:
             lines.append("")
             lines.append("Not measured:")
-            lines.extend(f"  {c.ref}: {c.reason}" for c in not_measured)
+            lines.extend(f"  {c.ref}: {c.reason}" + (" (removed)" if c.removed else "") for c in not_measured)
+        if over_budget:
+            sizes = ", ".join(f"{c.target.model} (~{c.download_gb or 0:.1f} GB)" for c in over_budget)
+            lines.append("")
+            lines.append(f"Suggested, but not downloaded (over --disk-budget or --max-candidates): {sizes}")
 
         lines.append("")
         if self.recommended is not None:
@@ -361,7 +402,8 @@ class PickReport:
         if measured:
             lines.append(
                 f"Pass counts within {self.margin} of each other are within the noise of a {self.suite_size}-case "
-                "suite. Memory is the fit estimate (~ when the file size is estimated)."
+                "suite. PER TASK, the speed used for ranking, is the median time to answer a case; TTFT and TOK/S "
+                "come from the benchmark. Memory is the fit estimate (~ when the file size is estimated)."
             )
         return "\n".join(lines)
 
@@ -372,13 +414,29 @@ def format_plan(candidates: Sequence[PickCandidate], hardware: HardwareProfile, 
     rows = []
     for c in candidates:
         memory = "?" if c.memory_gb is None else f"{'' if c.memory_exact else '~'}{c.memory_gb:.1f} GB"
-        verdict = "will run" if c.status == "pending" else c.status
+        verdict: str
+        if c.status != "pending":
+            verdict = c.status
+        elif not c.installed:
+            verdict = f"download ~{c.download_gb or 0:.1f} GB"
+        else:
+            verdict = "will run"
         rows.append([c.ref, c.quant.quant if c.quant else "?", c.placement, memory, verdict, c.reason])
     headers = ["MODEL", "QUANT", "PLACEMENT", "MEMORY", "STATUS", ""]
     widths = [max(len(row[i]) for row in [headers, *rows]) for i in range(len(headers))]
     for row in [headers, *rows]:
         lines.append(" ".join(v.rjust(widths[i]) if i == 3 else v.ljust(widths[i]) for i, v in enumerate(row)).rstrip())
     return "\n".join(lines)
+
+
+_LOOPBACK = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+
+def is_local_host(host: str) -> bool:
+    """Whether a server address (with or without a scheme) points at this machine."""
+    from urllib.parse import urlparse
+
+    return urlparse(host if "://" in host else f"http://{host}").hostname in _LOOPBACK
 
 
 def _ollama_key(model: str) -> str:
@@ -434,7 +492,7 @@ def _quant_in_use(recommendation: FitRecommendation, target: ModelTarget) -> Qua
 
 def _failure_reason(error: Exception) -> str:
     if isinstance(error, ModelNotDownloadedError):
-        return "not downloaded (pick never downloads models; pull it first)"
+        return "not downloaded (pull it first, or let --suggest --pull download suggested models)"
     text = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
     if not isinstance(error, OmniLLMError):
         text = f"{type(error).__name__}: {text}"
@@ -447,6 +505,13 @@ def _duration(seconds: float) -> str:
 
 
 Analyze = Callable[..., FitRecommendation]
+
+
+def limit_candidates(candidates: Sequence[PickCandidate], max_candidates: int) -> None:
+    """Keeps the first `max_candidates` pending candidates (in order) and marks the rest skipped."""
+    runnable = [c for c in candidates if c.status == "pending"]
+    for candidate in runnable[max_candidates:]:
+        candidate.status, candidate.reason = "skipped", f"left out by --max-candidates {max_candidates}"
 
 
 class PickHarness:
@@ -462,6 +527,8 @@ class PickHarness:
         self.manager = manager or LocalLLMManager()
         self.hardware = hardware
         self._analyze = analyze  # None: omnillm.core.fit.analyze_model_fit
+        #: VRAM held by loaded Ollama models that the auto-detected profile counts as free.
+        self.reclaimed_vram_gb = 0.0
 
     def plan(
         self,
@@ -473,7 +540,7 @@ class PickHarness:
     ) -> list[PickCandidate]:
         """Resolves each reference and keeps the ones `fit` says run here; the rest are marked skipped."""
         if self.hardware is None:
-            self.hardware = detect_hardware()
+            self.hardware = self._detect_hardware()
         candidates: list[PickCandidate] = []
         for ref in dict.fromkeys(refs):
             candidate = PickCandidate(ref=ref, target=self.manager.resolve(ref))
@@ -505,10 +572,31 @@ class PickHarness:
                 needed = f": {smallest.quant} needs ~{smallest.required_memory_gb:.1f} GB" if smallest else ""
                 candidate.status, candidate.reason = "skipped", f"doesn't fit at context {context_length:,}{needed}"
         if max_candidates is not None:
-            runnable = [c for c in candidates if c.status == "pending"]
-            for candidate in runnable[max_candidates:]:
-                candidate.status, candidate.reason = "skipped", f"left out by --max-candidates {max_candidates}"
+            limit_candidates(candidates, max_candidates)
         return candidates
+
+    def _detect_hardware(self) -> HardwareProfile:
+        """This machine, counting VRAM held by models a local Ollama has loaded as free (see `reclaimed_vram_gb`).
+
+        Otherwise a model left loaded by an earlier run would make every candidate look like it needs CPU offload,
+        and pick would measure them that way, although Ollama unloads idle models when a new one needs the room.
+        """
+        from omnillm.adapters.ollama_adapter import OllamaAdapter
+
+        hardware = detect_hardware()
+        held = 0
+        for name in self.manager.backend_names:
+            try:
+                adapter = self.manager._get_backend(name)
+            except (BackendUnavailableError, ImportError):
+                continue
+            if isinstance(adapter, OllamaAdapter) and is_local_host(adapter.host):
+                held += adapter.loaded_vram_bytes()
+        if held and hardware.has_cuda:
+            free = min(hardware.total_vram_gb, hardware.free_vram_gb + held / GIB)
+            self.reclaimed_vram_gb = free - hardware.free_vram_gb
+            hardware.free_vram_gb = free
+        return hardware
 
     def _runs_locally(self, backend: str) -> bool:
         """Whether `fit`'s analysis of this machine applies: Ollama and llama.cpp backends, not other servers."""
@@ -542,7 +630,7 @@ class PickHarness:
         if prefer not in PREFER_CHOICES:
             raise ValueError(f"prefer must be one of {PREFER_CHOICES}, not {prefer!r}.")
         if self.hardware is None:
-            self.hardware = detect_hardware()
+            self.hardware = self._detect_hardware()
         say = progress or (lambda _message: None)
         runnable = [c for c in candidates if c.status == "pending"]
         for index, candidate in enumerate(runnable, start=1):
@@ -550,10 +638,14 @@ class PickHarness:
             say(f"[{index}/{len(runnable)}] {candidate.ref} ({candidate.placement}{size})".replace(" (?)", ""))
             self._measure(candidate, test_cases, context_length, bench_prompt, bench_tokens, bench_runs, seed)
             if candidate.status == "ok":
-                result = f"{candidate.passed}/{candidate.total} passed, {candidate.tokens_per_second:.1f} tok/s"
+                result = (
+                    f"{candidate.passed}/{candidate.total} passed, {_format_seconds(candidate.seconds_per_task)} "
+                    f"per task, {candidate.tokens_per_second:.1f} tok/s"
+                )
             else:
                 result = f"failed: {candidate.reason}"
-            say(f"      {result} in {_duration(candidate.elapsed_s)}{self._eta(runnable, index)}")
+            loading = f", {_duration(candidate.load_s)} loading" if candidate.load_s >= 5 else ""
+            say(f"      {result} in {_duration(candidate.elapsed_s)}{loading}{self._eta(runnable, index)}")
 
         margin = tie_margin(len(test_cases))
         measured = [c for c in candidates if c.status == "ok"]
@@ -574,19 +666,23 @@ class PickHarness:
 
     @staticmethod
     def _eta(runnable: Sequence[PickCandidate], done: int) -> str:
-        """Time left, scaling the time spent so far by model size (bigger models run slower)."""
+        """Time left: measuring time scaled by model size (bigger models run slower), plus the average load.
+
+        Loading is kept apart because it doesn't scale with size the same way: the first model often loads
+        from a cold disk cache and takes far longer than the rest.
+        """
         remaining = runnable[done:]
         if not remaining:
             return ""
         finished = runnable[:done]
-        spent = sum(c.elapsed_s for c in finished)
-        sized = all(c.memory_gb for c in runnable)
-        if sized:
-            per_gb = spent / sum(c.memory_gb or 0 for c in finished)
+        loading = sum(c.load_s for c in finished) / len(finished)
+        measuring = sum(max(c.elapsed_s - c.load_s, 0.0) for c in finished)
+        if all(c.memory_gb for c in runnable):
+            per_gb = measuring / sum(c.memory_gb or 0 for c in finished)
             left = per_gb * sum(c.memory_gb or 0 for c in remaining)
         else:
-            left = spent / len(finished) * len(remaining)
-        return f"; about {_duration(left)} left"
+            left = measuring / len(finished) * len(remaining)
+        return f"; about {_duration(left + loading * len(remaining))} left"
 
     def _measure(
         self,
@@ -617,6 +713,7 @@ class PickHarness:
                 messages=[{"role": "user", "content": "Reply with OK."}],
                 **{**options, "max_tokens": 8},
             )
+            candidate.load_s = time.perf_counter() - start
             candidate.eval = EvalHarness(self.manager).run_suite(target.backend, target.model, test_cases, **options)
             bench_options = {key: value for key, value in options.items() if key != "max_tokens"}
             suite = BenchmarkHarness(self.manager).run(

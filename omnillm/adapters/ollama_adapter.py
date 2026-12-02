@@ -153,6 +153,39 @@ class OllamaAdapter(LLMBackend):
             client.pull(model_name)
         self._known_models.add(model_name)
 
+    def download_model(self, model_name: str, progress: Callable[[int, int], None] | None = None) -> None:
+        """Pulls a model (even if `local_files_only` would forbid it), reporting (completed, total) bytes.
+
+        Ollama pulls a model as several layers, each with its own progress; `progress` gets the sums.
+        """
+        layers: dict[str, tuple[int, int]] = {}
+        with self._errors():
+            for update in self._require_client().pull(model_name, stream=True):
+                total = _value(update, "total") or 0
+                if progress is None or not total:
+                    continue
+                layers[_value(update, "digest") or ""] = (_value(update, "completed") or 0, total)
+                progress(sum(done for done, _ in layers.values()), sum(size for _, size in layers.values()))
+        self._known_models.add(model_name)
+
+    def loaded_vram_bytes(self) -> int:
+        """VRAM held by the models this Ollama server has loaded (0 if it can't tell).
+
+        Ollama unloads idle models when a new one needs the room, so this memory is available to the next model.
+        """
+        try:
+            with self._errors():
+                running = self._require_client().ps()
+        except Exception:  # an old server without /api/ps, or unreachable: assume nothing is loaded
+            return 0
+        return sum(_value(model, "size_vram") or 0 for model in (_value(running, "models", []) or []))
+
+    def delete_model(self, model_name: str) -> None:
+        """Removes a model from the Ollama server."""
+        with self._errors():
+            self._require_client().delete(model_name)
+        self._known_models.discard(model_name)
+
     @staticmethod
     def _runtime_options(runtime: RuntimeOptions) -> dict[str, Any]:
         """Maps llama.cpp-style runtime options to Ollama's: `n_ctx` -> `num_ctx`, `n_gpu_layers` -> `num_gpu`.
@@ -221,6 +254,7 @@ class OllamaAdapter(LLMBackend):
         tool_calls = cls._tool_calls(message)
         return ChatResponse(
             content=_value(message, "content", "") or "",
+            reasoning=_value(message, "thinking", "") or "",
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else cls._finish_reason(response),
             usage=cls._usage(response),
@@ -232,6 +266,7 @@ class OllamaAdapter(LLMBackend):
         done = bool(_value(response, "done"))
         return ChatChunk(
             content=_value(message, "content", "") or "",
+            reasoning=_value(message, "thinking", "") or "",
             tool_calls=cls._tool_calls(message),
             finish_reason=cls._finish_reason(response) if done else None,
             usage=cls._usage(response) if done else None,
