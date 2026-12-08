@@ -7,12 +7,14 @@ Paste real output into the transcript; this script only lays it out and animates
     @title <text>      window title
     @size <cols> <rows>
     @wait <seconds>    pause before the next line appears
+    @clear             clear the screen: the next lines start a new scene at the top
     $ <command>        typed out character by character
     #<style> <text>    one output line in a style: dim, green, bold, blue, yellow (e.g. "#green → best")
     <text>             an output line in the default color
 
-Everything appears in order, stays for `@hold` seconds (default 6) after the last line, then the loop restarts.
-With --static, the SVG shows the final frame without animation, e.g. to screenshot it as a PNG:
+Everything appears in order and stays until the next @clear, or for `@hold` seconds (default 6) after the last
+line; then the loop restarts. With --static, the SVG shows the final frame (the last scene) without animation, e.g. to
+screenshot it as a PNG:
 
     google-chrome --headless --screenshot=out.png --window-size=W,H --force-device-scale-factor=2 file://$PWD/out.svg
 """
@@ -45,46 +47,56 @@ class Item:
     text: str
     style: str
     col: int = 0
+    scene: int = 0
 
 
-def parse(transcript: str) -> tuple[dict[str, str], list[Item], float]:
+def parse(transcript: str) -> tuple[dict[str, str], list[Item], list[float]]:
+    """Settings, the items in order, and when each scene ends (the last one is the loop's length)."""
     meta = {"title": "omnillm", "cols": "120", "rows": "30", "hold": "6"}
     items: list[Item] = []
+    scene_ends: list[float] = []
     t, row = 0.6, 0
     for raw in transcript.splitlines():
         if raw.startswith("@"):
             key, _, value = raw[1:].partition(" ")
             if key == "wait":
                 t += float(value)
+            elif key == "clear":
+                scene_ends.append(t)
+                t, row = t + 0.4, 0
             elif key == "size":
                 meta["cols"], meta["rows"] = value.split()
             else:
                 meta[key] = value
             continue
         if raw.startswith("$ "):
-            items.append(Item(t, row, "$", "prompt"))
+            items.append(Item(t, row, "$", "prompt", scene=len(scene_ends)))
             for i, ch in enumerate(raw[2:]):
-                items.append(Item(t + 0.3 + i * TYPE_S, row, ch, "default", col=2 + i))
+                items.append(Item(t + 0.3 + i * TYPE_S, row, ch, "default", col=2 + i, scene=len(scene_ends)))
             t += 0.3 + len(raw) * TYPE_S + 0.5
         else:
             style, text = "default", raw
             if raw.startswith("#") and " " in raw and raw[1:].split(" ", 1)[0] in COLORS:
                 style, text = raw[1:].split(" ", 1)
-            items.append(Item(t, row, text, style))
+            items.append(Item(t, row, text, style, scene=len(scene_ends)))
             t += LINE_S
         row += 1
-    return meta, items, t + float(meta["hold"])
+    scene_ends.append(t + float(meta["hold"]))
+    return meta, items, scene_ends
 
 
 def render(transcript: str, *, static: bool = False) -> str:
     """The animated SVG, or with `static` its last frame (for a PNG screenshot)."""
-    meta, items, total = parse(transcript)
+    meta, items, scene_ends = parse(transcript)
+    total = scene_ends[-1]
+    if static:
+        items = [item for item in items if item.scene == len(scene_ends) - 1]
     width = round(2 * PAD_X + int(meta["cols"]) * CHAR_W)
     height = round(TOP + int(meta["rows"]) * LINE_H)
-    end = (total - 0.3) / total * 100
     css, body = [], []
     for n, item in enumerate(items, start=1):
         on = item.at / total * 100
+        end = (scene_ends[item.scene] - 0.3) / total * 100
         if not static:
             css.append(
                 f"@keyframes k{n}{{0%,{on:.3f}%{{opacity:0}}{on + 0.01:.3f}%,{end:.3f}%{{opacity:1}}"

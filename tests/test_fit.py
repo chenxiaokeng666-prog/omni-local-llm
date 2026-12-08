@@ -199,3 +199,41 @@ def test_save_alias_refuses_non_hf_sources(tmp_path: Path):
     with pytest.raises(InvalidRequestError, match="--save-alias needs a Hugging Face GGUF repo"):
         save_alias(rec, rec.results[0], "m", tmp_path / "x.toml")
     assert not (tmp_path / "x.toml").exists()
+
+
+def test_cli_pull_save_alias_and_errors_are_ascii(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    from omnillm.__main__ import _handle_fit, build_parser
+
+    rec = analyze_model_fit("org/Llama-GGUF", hardware=HW, hf_client=hub_client(gguf_hub()))
+    monkeypatch.setattr(fit_module, "analyze_model_fit", lambda *args, **kwargs: rec)
+    monkeypatch.setattr("omnillm.core.hardware.detect_hardware", lambda: HW)
+
+    def fake_download(repo, files, revision="main", progress=None):
+        if progress:
+            progress(files[0])
+        return Path("/cache") / files[0]
+
+    monkeypatch.setattr(fit_module, "download_hf_files", fake_download)
+    config = tmp_path / "omnillm.toml"
+    config.write_text('default_backend = "ollama"\n')
+    parser = build_parser()
+
+    _handle_fit(parser.parse_args(["fit", "org/Llama-GGUF", "--pull", "--save-alias", "smol", "--config", str(config)]))
+    captured = capsys.readouterr()
+    assert captured.out.isascii() and captured.err.isascii()
+    assert "Downloading Llama-Q8_0.gguf" in captured.err
+    assert "Q8_0 downloaded to" in captured.out and "Saved alias 'smol'" in captured.out
+
+    # Errors: a duplicate alias, an unknown quant, conflicting memory flags.
+    for argv in (
+        ("org/Llama-GGUF", "--pull", "--save-alias", "smol", "--config", str(config)),
+        ("org/Llama-GGUF", "--pull", "--quant", "IQ1_S"),
+        ("org/Llama-GGUF", "--vram", "8", "--unified"),
+    ):
+        with pytest.raises(SystemExit):
+            _handle_fit(parser.parse_args(["fit", *argv]))
+        captured = capsys.readouterr()
+        assert captured.out.isascii() and captured.err.isascii()
+        assert "Error: " in captured.err
